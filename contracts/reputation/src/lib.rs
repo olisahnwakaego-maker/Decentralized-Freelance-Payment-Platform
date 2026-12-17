@@ -25,6 +25,8 @@
 //! read-only `decimals()` call on the escrow's token. `get_aggregate` is a single
 //! storage read with no cross-contract call (see the cost model in
 //! `docs/REPUTATION.md`).
+//! - The admin can upgrade the contract bytecode in place with `set_code`; the
+//!   contract address, ratings and aggregates are preserved.
 //! - Phase 3 (future work, not yet filed): skill-tag endorsements.
 
 #![no_std]
@@ -32,7 +34,7 @@
 use interface::{EscrowClient, EscrowData, EscrowStatus};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token::TokenClient,
-    Address, Env,
+    Address, BytesN, ContractExecutable, Env,
 };
 
 // ---------------------------------------------------------------------------
@@ -89,6 +91,8 @@ pub enum DataKey {
     RatingCounted(Address, Address, u64),
     /// ratee → the maintained weighted aggregate.
     Aggregate(Address),
+    /// The only address `init` accepts as admin, set by the constructor.
+    ExpectedAdmin,
     Admin,
     EscrowContract,
 }
@@ -109,6 +113,15 @@ pub struct Rated {
     pub count: u64,
     /// The ratee's weighted-aggregate total_score after this rating is recorded.
     pub total_score: u64,
+}
+
+/// Admin upgraded the contract bytecode in place (see `docs/EVENTS.md`).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeUpdated {
+    #[topic]
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -143,9 +156,21 @@ pub struct ReputationContract;
 
 #[contractimpl]
 impl ReputationContract {
+    /// Runs inside the deploy transaction and records who may call `init`, so
+    /// nobody else can claim a freshly deployed contract in between.
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage()
+            .instance()
+            .set(&DataKey::ExpectedAdmin, &admin);
+    }
+
     /// One-time initialisation: set the admin and the trusted escrow contract.
     pub fn init(env: Env, admin: Address, escrow_contract: Address) -> Result<(), ReputationError> {
         admin.require_auth();
+        let expected: Option<Address> = env.storage().instance().get(&DataKey::ExpectedAdmin);
+        if expected != Some(admin.clone()) {
+            return Err(ReputationError::Unauthorized);
+        }
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(ReputationError::AlreadyInitialized);
         }
@@ -169,6 +194,31 @@ impl ReputationContract {
             .instance()
             .set(&DataKey::EscrowContract, &escrow_contract);
         Self::extend_instance(&env);
+        Ok(())
+    }
+
+    /// Upgrade the contract to a new WASM binary. Admin only.
+    ///
+    /// `new_wasm_hash` must be the hash of bytecode already installed on the
+    /// network. The contract address and all storage are kept, so the new code
+    /// must keep the `DataKey` layout. It takes effect from the next
+    /// invocation. To roll back, call this again with the previous hash.
+    pub fn set_code(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), ReputationError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(ReputationError::NotInitialized)?;
+        admin.require_auth();
+        env.deployer()
+            .update_current_contract(ContractExecutable::Wasm(new_wasm_hash.clone()));
+        Self::extend_instance(&env);
+
+        CodeUpdated {
+            admin,
+            new_wasm_hash,
+        }
+        .publish(&env);
         Ok(())
     }
 
